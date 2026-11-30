@@ -1,0 +1,212 @@
+import { randomUUID } from 'node:crypto'
+
+export const name = 'dsh-workspace-transfer'
+export const inject = [
+  'commands',
+  'workspaceRegistry',
+  'agents',
+  'sessions',
+  'sessionQuery',
+  'agentDefaultModel',
+]
+
+const FORKED_STARTED = 'The history inherited by this branch records this tool call starting but does not include its result. The parent session may have completed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
+const FORKED_NOT_STARTED = 'The history inherited by this branch has no record of this tool call starting. The parent session may have executed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
+
+/** Faithful local copy of dsh-session's buildForkSeed + openTurnClosers. */
+function buildForkSeed(events, boundary) {
+  const prefix = events.slice(0, boundary + 1).map(event => structuredClone(event))
+  prefix.push({ type: 'session/end-seed', seq: boundary + 1, time: events[boundary].time, data: { inherited: true } })
+
+  let openTurn
+  let openStep
+  const pending = new Map()
+  let last
+  const observe = (event) => {
+    last = { seq: event.seq, time: event.time }
+    switch (event.type) {
+      case 'turn/start': case 'turn/end': case 'step/end':
+        pending.clear(); break
+      case 'assistant/message':
+        for (const block of event.data.message.content) {
+          if (block.type === 'tool-call') pending.set(block.id, { turn: event.data.turn, step: event.data.step })
+        }
+        break
+      case 'tool/call': {
+        const entry = pending.get(event.data.callId)
+        if (entry) entry.callSeq = event.seq
+        break
+      }
+      case 'tool/result': {
+        const callId = event.data.message.source.callId
+        const entry = pending.get(callId)
+        if (event.surfaceOp === 'append' && entry && entry.turn === event.data.turn && entry.step === event.data.step) {
+          pending.delete(callId)
+        }
+        break
+      }
+      default: break
+    }
+  }
+  for (const event of prefix) {
+    observe(event)
+    switch (event.type) {
+      case 'turn/start': openTurn = event.data.turn; openStep = undefined; break
+      case 'turn/end': openTurn = undefined; openStep = undefined; break
+      case 'step/start': openStep = event.data.step; break
+      case 'step/end': openStep = undefined; break
+      default: break
+    }
+  }
+  if (openTurn === undefined || last === undefined) return prefix
+
+  const closers = []
+  let seq = last.seq + 1
+  for (const [callId, entry] of pending) {
+    const started = entry.callSeq !== undefined
+    closers.push({
+      type: 'tool/result',
+      seq: seq++,
+      time: last.time,
+      surfaceOp: 'append',
+      data: {
+        turn: entry.turn,
+        step: entry.step,
+        message: {
+          id: `forked-tool-result-${callId}-${seq}`,
+          role: 'tool',
+          toolCallId: callId,
+          isError: true,
+          source: { kind: 'tool', callId },
+          content: [{ type: 'text', text: started ? FORKED_STARTED : FORKED_NOT_STARTED }],
+        },
+        error: {
+          name: started ? 'ToolOutcomeUnknownError' : 'ToolNotStartedError',
+          code: started ? 'TOOL_OUTCOME_UNKNOWN' : 'TOOL_NOT_STARTED',
+        },
+      },
+      ...(started ? { sourceEventSeqs: [entry.callSeq] } : {}),
+    })
+  }
+  let next = last.seq + closers.length + 1
+  if (openStep !== undefined) {
+    closers.push({ type: 'step/end', seq: next++, time: last.time, data: { turn: openTurn, step: openStep } })
+  }
+  closers.push({ type: 'turn/end', seq: next, time: last.time, data: { turn: openTurn, reason: { kind: 'forked' } } })
+  return prefix.concat(closers)
+}
+
+export function apply(ctx, config = {}) {
+  const enabled = config.enabled !== false
+  const targets = () => ctx.workspaceRegistry.list().map(w => ({ id: w.id, title: w.title, path: w.path }))
+
+  const resolveTarget = (rawInput) => {
+    const workspaces = ctx.workspaceRegistry.list()
+    const needle = String(rawInput ?? '').trim().toLowerCase()
+    if (!needle) return { workspaces, target: undefined, ambiguous: [] }
+    const byId = workspaces.find(w => w.id.toLowerCase() === needle)
+    if (byId) return { workspaces, target: byId, ambiguous: [] }
+    const matches = workspaces.filter(w => w.title.toLowerCase().includes(needle))
+    return { workspaces, target: matches.length === 1 ? matches[0] : undefined, ambiguous: matches }
+  }
+
+  const format = (list) => list.length
+    ? list.map(w => `- ${w.title} [${w.id}]`).join('\n')
+    : '(no workspaces registered)'
+
+  return ctx.effect(() => {
+    const move = ctx.commands.register({
+      name: 'movews',
+      description: 'Copy this conversation into another workspace and archive the original',
+      input: { hint: '<workspace title or id>' },
+      async handler(invocation) {
+        if (!enabled) return { kind: 'error', text: 'Workspace transfer is disabled.' }
+        const source = invocation.agent?.session
+        if (source === undefined) return { kind: 'error', text: 'This command needs an open conversation.' }
+        const boundary = source.seq - 1
+        if (boundary < 0) return { kind: 'error', text: 'This conversation has no durable history to copy yet.' }
+
+        const { workspaces, target, ambiguous } = resolveTarget(invocation.rawInput)
+        if (target === undefined) {
+          return { kind: 'error', text: ambiguous.length > 1
+            ? `Several workspaces match:\n${format(ambiguous)}`
+            : `Choose a target workspace. Usage: /movews <title or id>\n${format(workspaces)}` }
+        }
+        const current = workspaces.find(w => w.sessionIds.includes(source.id))
+        if (current?.id === target.id) return { kind: 'error', text: 'This conversation already belongs to that workspace.' }
+
+        let events
+        try {
+          const observed = await ctx.sessionQuery.observeSession(source.id)
+          events = observed.events
+          if (!Array.isArray(events) || boundary >= events.length || events[boundary]?.seq !== boundary) {
+            throw new Error('boundary mismatch')
+          }
+        } catch (error) {
+          return { kind: 'error', text: `Could not read history: ${String(error)}` }
+        }
+
+        const seed = buildForkSeed(events, boundary)
+        const childId = `session-${randomUUID()}`
+        const selection = ctx.agentDefaultModel.currentSelection()
+        let handle
+        try {
+          handle = await ctx.agents.create({
+            sessionId: childId,
+            seed,
+            inheritedEventCount: boundary + 1,
+            // Immutable header cwd is set correctly at creation, so the child
+            // belongs to the target workspace from the start.
+            meta: { cwd: target.path, isSeeded: true },
+            ...(selection === undefined ? {} : { agentOptions: { provider: selection.provider, model: selection.model } }),
+          })
+        } catch (error) {
+          return { kind: 'error', text: `Could not create the copy: ${String(error)}` }
+        }
+
+        try {
+          await target.attachSession(childId)
+        } catch (error) {
+          await handle.dispose().catch(() => {})
+          return { kind: 'error', text: `Copy created but not attached: ${String(error)}` }
+        }
+
+        let archived = false
+        try {
+          await ctx.workspaceRegistry.archiveSession(source.id, { stopActivity: true })
+          archived = true
+        } catch {
+          // child is already safe in target; keeping source visible is safe
+        }
+        return { kind: 'success', text: archived
+          ? `Moved to "${target.title}". Original archived. New session: ${childId}`
+          : `Copied to "${target.title}". Original still visible. New session: ${childId}` }
+      },
+    })
+
+    // Explicit cleanup for sessions left ungrouped by earlier failed attempts.
+    const clean = ctx.commands.register({
+      name: 'moveclean',
+      description: 'Archive ungrouped sessions left by failed transfers (requires confirm)',
+      input: { hint: '<confirm>' },
+      async handler(invocation) {
+        if (String(invocation.rawInput || '').trim() !== 'confirm') {
+          return { kind: 'error', text: 'Usage: /moveclean confirm — archives all ungrouped sessions.' }
+        }
+        const workspaces = ctx.workspaceRegistry.list()
+        const accounted = new Set(workspaces.flatMap(w => w.sessionIds))
+        const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
+        const orphans = ctx.sessions.list()
+          .filter(s => !accounted.has(s.id) && !archived.has(s.id) && s.header.isSeeded === true && !s.header.origin)
+          .map(s => s.id)
+        const done = []
+        for (const id of orphans) {
+          try { await ctx.workspaceRegistry.archiveSession(id, { stopActivity: true }); done.push(id) } catch { /* keep going */ }
+        }
+        return { kind: 'success', text: `Archived ${done.length} ungrouped copied session(s).` }
+      },
+    })
+
+    return () => { void move(); void clean() }
+  })
+}

@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-workspace-transfer
+      name: '@local/dsh-workspace-transfer'
+      config:
+        enabled: true

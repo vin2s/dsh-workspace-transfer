@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workspace transfer",
+    "description": "Move a conversation between workspaces by dragging a session row onto a workspace header, or with /movews <workspace>. Copies the conversation into the target workspace with that directory and archives the original. The copy gets a new session ID. Uses only public DSH APIs so Harness upgrades do not overwrite the plugin."
+  }
+}
