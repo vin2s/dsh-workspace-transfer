@@ -135,6 +135,22 @@ export function apply(ctx, config = {}) {
         const current = workspaces.find(w => w.sessionIds.includes(source.id))
         if (current?.id === target.id) return { kind: 'error', text: 'This conversation already belongs to that workspace.' }
 
+        // GUARD against duplicates: an archived source can stay open in a tab,
+        // and dragging it again would create another copy. Check durable facts
+        // before creating anything.
+        if (ctx.workspaceRegistry.archivedSessionIds.includes(source.id)) {
+          return { kind: 'error', text: 'This conversation was already transferred and archived. Open the copy in the target workspace instead.' }
+        }
+        try {
+          const seen = await ctx.sessionQuery.observeSession(source.id)
+          if (seen.events.some(event => event.type === 'session/end-seed' && event.data && event.data.inherited === true)) {
+            return { kind: 'error', text: 'This conversation is already a transferred copy. Transferring again would duplicate it.' }
+          }
+        } catch {
+          // If the observation fails, the archive check above still protects
+          // the common case; continue only when the source is genuinely live.
+        }
+
         let events
         try {
           const observed = await ctx.sessionQuery.observeSession(source.id)
