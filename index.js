@@ -134,12 +134,11 @@ export function apply(ctx, config = {}) {
     try {
       if (live !== undefined) await ctx.sessions.flush(live)
     } catch { /* ignore */ }
-    // Remove from workspace accounting before touching files.
+    // Remove from workspace accounting and the global archive set. Never
+    // re-archive here: that is exactly what left the source visible in archive.
+    try { await ctx.workspaceRegistry.unarchiveSession(sessionId) } catch { /* ignore */ }
     for (const workspace of ctx.workspaceRegistry.list()) {
-      if (workspace.sessionIds.includes(sessionId)) {
-        try { await ctx.workspaceRegistry.unarchiveSession(sessionId) } catch { /* ignore */ }
-        try { await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }) } catch { /* ignore */ }
-      }
+      try { await workspace.detachSession(sessionId) } catch { /* ignore */ }
     }
     if (location && location.kind === 'jsonl' && typeof location.path === 'string') {
       try {
