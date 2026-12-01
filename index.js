@@ -101,6 +101,9 @@ function buildForkSeed(events, boundary) {
 
 export function apply(ctx, config = {}) {
   const enabled = config.enabled !== false
+  // Сессии, уже перенесённые в этом процессе. Не снимаем флаг после успеха —
+  // вкладка с исходником остаётся открытой и её можно перетащить повторно.
+  const transferred = new Set()
   const targets = () => ctx.workspaceRegistry.list().map(w => ({ id: w.id, title: w.title, path: w.path }))
 
   const resolveTarget = (rawInput) => {
@@ -165,6 +168,9 @@ export function apply(ctx, config = {}) {
         const boundary = source.seq - 1
         if (boundary < 0) return { kind: 'error', text: 'This conversation has no durable history to copy yet.' }
 
+        if (transferred.has(source.id)) {
+          return { kind: 'error', text: 'Эта беседа уже перенесена. Откройте копию в целевом рабочем пространстве.' }
+        }
         const { workspaces, target, ambiguous } = resolveTarget(invocation.rawInput)
         if (target === undefined) {
           return { kind: 'error', text: ambiguous.length > 1
@@ -201,6 +207,9 @@ export function apply(ctx, config = {}) {
           return { kind: 'error', text: `Could not read history: ${String(error)}` }
         }
 
+        // Помечаем до создания копии: команда уже записала command/run в лог,
+        // и повторный drag из открытой вкладки не должен создавать ещё копию.
+        transferred.add(source.id)
         const seed = buildForkSeed(events, boundary)
         const childId = `session-${randomUUID()}`
         const selection = ctx.agentDefaultModel.currentSelection()
@@ -216,12 +225,16 @@ export function apply(ctx, config = {}) {
             ...(selection === undefined ? {} : { agentOptions: { provider: selection.provider, model: selection.model } }),
           })
         } catch (error) {
+          // Не удалось создать копию — разрешаем повторную попытку.
+          transferred.delete(source.id)
           return { kind: 'error', text: `Could not create the copy: ${String(error)}` }
         }
 
         try {
           await target.attachSession(childId)
-        } catch (error) {
+        } catch {
+          // Копия создана, но не прикреплена — снимаем метку, чтобы можно было повторить.
+          transferred.delete(source.id)
           await handle.dispose().catch(() => {})
           return { kind: 'error', text: `Copy created but not attached: ${String(error)}` }
         }
