@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readdir, rmdir, unlink } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 export const name = 'dsh-workspace-transfer'
 export const inject = [
@@ -7,6 +9,7 @@ export const inject = [
   'agents',
   'sessions',
   'sessionQuery',
+  'sessionPersistence',
   'agentDefaultModel',
 ]
 
@@ -114,6 +117,43 @@ export function apply(ctx, config = {}) {
     ? list.map(w => `- ${w.title} [${w.id}]`).join('\n')
     : '(no workspaces registered)'
 
+  /** Remove a transferred source session completely: close its agent, drop
+   * workspace membership, and delete its durable log directory. Best-effort on
+   * external file removal; the in-memory/session-store part is authoritative. */
+  const hardDelete = async (sessionId) => {
+    const agent = ctx.agents.get(sessionId)
+    if (agent !== undefined) {
+      try { await agent.cancel() } catch { /* ignore */ }
+    }
+    let location
+    try {
+      const snap = await ctx.sessionPersistence.stat(sessionId)
+      location = snap && snap.location
+    } catch { /* ignore */ }
+    const live = ctx.sessions.get(sessionId)
+    try {
+      if (live !== undefined) await ctx.sessions.flush(live)
+    } catch { /* ignore */ }
+    // Remove from workspace accounting before touching files.
+    for (const workspace of ctx.workspaceRegistry.list()) {
+      if (workspace.sessionIds.includes(sessionId)) {
+        try { await ctx.workspaceRegistry.unarchiveSession(sessionId) } catch { /* ignore */ }
+        try { await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }) } catch { /* ignore */ }
+      }
+    }
+    if (location && location.kind === 'jsonl' && typeof location.path === 'string') {
+      try {
+        const dir = dirname(location.path)
+        for (const name of await readdir(dir)) {
+          if (name.startsWith('session') || name === 'session.lock' || name.endsWith('.lock')) {
+            await unlink(join(dir, name)).catch(() => {})
+          }
+        }
+        await rmdir(dir).catch(() => {})
+      } catch { /* ignore */ }
+    }
+  }
+
   return ctx.effect(() => {
     const move = ctx.commands.register({
       name: 'movews',
@@ -188,14 +228,20 @@ export function apply(ctx, config = {}) {
         }
 
         let archived = false
+        let deleted = false
         try {
-          await ctx.workspaceRegistry.archiveSession(source.id, { stopActivity: true })
-          archived = true
+          await hardDelete(source.id)
+          deleted = true
         } catch {
-          // child is already safe in target; keeping source visible is safe
+          // If the hard delete failed, fall back to archiving so no duplicate
+          // can be created from a live source.
+          try {
+            await ctx.workspaceRegistry.archiveSession(source.id, { stopActivity: true })
+            archived = true
+          } catch { /* nothing else we can safely do */ }
         }
-        return { kind: 'success', text: archived
-          ? `Moved to "${target.title}". Original archived. New session: ${childId}`
+        return { kind: 'success', text: (deleted || archived)
+          ? `Moved to "${target.title}". Original ${deleted ? 'deleted' : 'archived'}. New session: ${childId}`
           : `Copied to "${target.title}". Original still visible. New session: ${childId}` }
       },
     })
