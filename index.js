@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { readdir, rmdir, unlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 export const name = 'dsh-workspace-transfer'
@@ -101,9 +101,26 @@ function buildForkSeed(events, boundary) {
 
 export function apply(ctx, config = {}) {
   const enabled = config.enabled !== false
-  // Сессии, уже перенесённые в этом процессе. Не снимаем флаг после успеха —
-  // вкладка с исходником остаётся открытой и её можно перетащить повторно.
+  // Постоянный список перенесённых сессий: переживает перезапуск Host.
+  const stateFile = join(process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '.', '.dsh'), 'dsh-workspace-transfer.json')
   const transferred = new Set()
+  let writeTail = Promise.resolve()
+  const loadTransferred = async () => {
+    try {
+      const parsed = JSON.parse(await readFile(stateFile, 'utf8'))
+      for (const id of Array.isArray(parsed.transferred) ? parsed.transferred : []) {
+        if (typeof id === 'string') transferred.add(id)
+      }
+    } catch { /* отсутствующий или повреждённый файл — пустое состояние */ }
+  }
+  const markTransferred = (id) => {
+    if (transferred.has(id)) return
+    transferred.add(id)
+    writeTail = writeTail.then(async () => {
+      await mkdir(dirname(stateFile), { recursive: true })
+      await writeFile(stateFile, JSON.stringify({ version: 1, transferred: [...transferred] }, null, 2) + '\n', 'utf8')
+    }).catch(() => { /* лучшие усилия: память всё равно защищает текущий процесс */ })
+  }
   const targets = () => ctx.workspaceRegistry.list().map(w => ({ id: w.id, title: w.title, path: w.path }))
 
   const resolveTarget = (rawInput) => {
@@ -155,6 +172,9 @@ export function apply(ctx, config = {}) {
       } catch { /* ignore */ }
     }
   }
+
+  // Загружаем постоянный список до регистрации команд.
+  void loadTransferred()
 
   return ctx.effect(() => {
     const move = ctx.commands.register({
@@ -210,6 +230,7 @@ export function apply(ctx, config = {}) {
         // Помечаем до создания копии: команда уже записала command/run в лог,
         // и повторный drag из открытой вкладки не должен создавать ещё копию.
         transferred.add(source.id)
+        markTransferred(source.id)
         const seed = buildForkSeed(events, boundary)
         const childId = `session-${randomUUID()}`
         const selection = ctx.agentDefaultModel.currentSelection()
